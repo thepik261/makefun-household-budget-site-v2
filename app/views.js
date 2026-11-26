@@ -1,319 +1,344 @@
-// Home Ledger views: one render function per section. Each returns HTML for
-// the month in state; main.js wires the controls after render.
+// Home Ledger — views.js
+// One render function per page. Each returns HTML for #view and wires up
+// its own controls afterwards. The month shown is passed in; the router in
+// main.js owns which page is live and which month is selected.
 
-import {
-  CATEGORIES, budgetProgress, categoryColor, formatDate, formatMoney, monthName,
-  monthTotals, monthTransactions, spendingByCategory,
-} from './data.js';
-import { donutChart, monthBars, progressBar, savingsRateBars } from './charts.js';
+const App = { render: function () { window.HomeLedger.render(); } };
 
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-  }[c]));
+function statCard(label, value, sub, tone) {
+  return (
+    '<article class="stat ' + (tone || '') + '">' +
+    '<p class="stat-label">' + esc(label) + '</p>' +
+    '<p class="stat-value">' + esc(value) + '</p>' +
+    '<p class="stat-sub">' + esc(sub) + '</p></article>'
+  );
 }
 
-function statCard(label, value, note, tone) {
-  return `<div class="stat${tone ? ` ${tone}` : ''}">
-    <span class="stat-label">${label}</span>
-    <strong class="stat-value">${value}</strong>
-    <span class="stat-note">${note}</span>
-  </div>`;
+function monthSwitcher(currentKey) {
+  const options = MONTHS.map((m) =>
+    '<option value="' + m.key + '"' + (m.key === currentKey ? ' selected' : '') + '>' + m.label + '</option>'
+  ).join('');
+  return '<label class="month-switch">Month <select id="month-select" aria-label="Choose a month">' + options + '</select></label>';
 }
 
-function txRow(t, withDelete) {
-  const sign = t.amount >= 0 ? '+' : '−';
-  const cls = t.amount >= 0 ? 'in' : 'out';
-  return `<tr>
-    <td>${formatDate(t.date)}</td>
-    <td>${esc(t.description)}</td>
-    <td><span class="chip">${esc(t.category)}</span></td>
-    <td>${esc(t.account)}</td>
-    <td class="amount ${cls}">${sign}${formatMoney(Math.abs(t.amount))}</td>
-    ${withDelete ? `<td><button type="button" class="mini danger" data-delete-tx="${t.id}">Delete</button></td>` : ''}
-  </tr>`;
+function billRow(bill, withToggle) {
+  const days = daysUntil(bill.due);
+  const when = bill.paid
+    ? 'Paid'
+    : days === 0 ? 'Due today' : days === 1 ? 'Due tomorrow' : days > 0 ? 'Due in ' + days + ' days' : 'Overdue by ' + -days + ' days';
+  const toggle = withToggle
+    ? '<button class="btn btn-small" data-bill="' + bill.id + '">' + (bill.paid ? 'Mark unpaid' : 'Mark paid') + '</button>'
+    : '';
+  return (
+    '<li class="bill-row' + (bill.paid ? ' bill-paid' : '') + '">' +
+    '<span class="bill-dot' + (bill.paid ? ' bill-dot-paid' : '') + '"></span>' +
+    '<span class="bill-main"><strong>' + esc(bill.name) + '</strong><span>' + niceDate(bill.due) + ' · ' + when + '</span></span>' +
+    '<span class="bill-amount">' + money(bill.amount) + '</span>' + toggle + '</li>'
+  );
 }
 
-export function renderDashboard(state) {
-  const month = state.month;
-  const totals = monthTotals(state, month);
-  const byCat = spendingByCategory(state, month);
-  const spentNoSavings = byCat.reduce((s, p) => s + p.amount, 0);
-  const budgets = budgetProgress(state, month);
-  const recent = monthTransactions(state, month).slice(0, 8);
-  const paid = state.paid[month] || {};
-  const upcoming = state.bills
-    .filter((b) => !paid[b.id])
-    .sort((a, b) => a.dueDay - b.dueDay)
-    .slice(0, 4);
-  const nextGoal = [...state.goals].sort((a, b) => b.saved / b.target - a.saved / a.target)[0];
-  const over = budgets.filter((b) => b.spent > b.limit);
+// ---- Dashboard ------------------------------------------------------------
 
-  return `<section class="page-head">
-    <div>
-      <h1>${monthName(month)} budget</h1>
-      <p class="lede">What the ${esc(state.household.name)} has coming in, going out, and left over — at a glance.</p>
-    </div>
-    <a class="btn primary" href="#/transactions">Add a transaction</a>
-  </section>
+function renderDashboard(monthKey) {
+  const t = monthTotals(monthKey);
+  const cats = categoryTotals(monthKey);
+  const top = Object.keys(cats).sort((a, b) => cats[b] - cats[a])[0];
+  const upcoming = state.bills.filter((b) => !b.paid).sort((a, b) => a.due.localeCompare(b.due)).slice(0, 4);
+  const month = state.months[monthKey];
+  const recent = month.expenses.slice().sort((a, b) => b.date.localeCompare(a.date)).slice(0, 6);
+  const legend = Object.keys(cats)
+    .map((name) => ({ name, value: cats[name] }))
+    .filter((e) => e.value > 0)
+    .sort((a, b) => b.value - a.value)
+    .map((e) =>
+      '<li><span class="swatch" style="background:' + categoryColor(e.name) + '"></span>' +
+      esc(e.name) + '<strong>' + money(e.value) + '</strong>' +
+      '<span class="muted">' + pct(e.value, t.spending) + '%</span></li>'
+    ).join('');
 
-  <section class="stats" aria-label="Month totals">
-    ${statCard('Money in', formatMoney(totals.income), 'Paychecks + freelance', 'good')}
-    ${statCard('Money out', formatMoney(totals.spending), 'All spending + transfers', 'bad')}
-    ${statCard('Left over', formatMoney(totals.saved), totals.saved >= 0 ? 'Saved this month' : 'Over budget this month', totals.saved >= 0 ? 'good' : 'bad')}
-    ${statCard('Savings rate', `${Math.round(totals.rate * 100)}%`, 'Share of income kept', '')}
-  </section>
-
-  ${over.length ? `<div class="alert">⚠ Over budget: ${over.map((b) => `${esc(b.category)} (${formatMoney(b.spent - b.limit)} over)`).join(', ')}. See <a href="#/budgets">Budgets</a>.</div>` : ''}
-
-  <div class="grid-2">
-    <section class="card">
-      <h2>Where the money went</h2>
-      ${donutChart(byCat, spentNoSavings)}
-    </section>
-    <section class="card">
-      <h2>Budgets this month</h2>
-      <ul class="budget-list">
-        ${budgets.slice(0, 5).map((b) => {
-          const frac = b.spent / b.limit;
-          const tone = frac > 1 ? 'over' : frac > 0.85 ? 'warn' : '';
-          const leftNote = b.left < 0
-            ? `${formatMoney(-b.left)} over`
-            : `${formatMoney(b.left)} left`;
-          return `<li>
-            <div class="budget-line"><span>${esc(b.category)}</span><span>${formatMoney(b.spent)} of ${formatMoney(b.limit)} · ${leftNote}</span></div>
-            ${progressBar(frac, tone)}
-          </li>`;
-        }).join('')}
-      </ul>
-      <p class="card-link"><a href="#/budgets">See all budgets &rarr;</a></p>
-    </section>
-  </div>
-
-  <div class="grid-2">
-    <section class="card">
-      <h2>Recent transactions</h2>
-      <table class="tx">
-        <thead><tr><th>Date</th><th>What</th><th>Category</th><th>Amount</th></tr></thead>
-        <tbody>${recent.map((t) => txRow(t, false)).join('')}</tbody>
-      </table>
-      <p class="card-link"><a href="#/transactions">All transactions &rarr;</a></p>
-    </section>
-    <div class="stack">
-      <section class="card">
-        <h2>Bills coming up</h2>
-        ${upcoming.length ? `<ul class="bill-list">${upcoming.map((b) => `<li><span>${esc(b.name)}</span><strong>${formatMoney(b.amount)}</strong><span class="due">due ${monthName(month).split(' ')[0]} ${b.dueDay}</span></li>`).join('')}</ul>` : '<p class="empty">Every bill this month is paid. 🎉</p>'}
-        <p class="card-link"><a href="#/bills">All bills &rarr;</a></p>
-      </section>
-      <section class="card">
-        <h2>Closest goal: ${esc(nextGoal.name)}</h2>
-        <p class="goal-figures"><strong>${formatMoney(nextGoal.saved)}</strong> of ${formatMoney(nextGoal.target)} — ${Math.round((nextGoal.saved / nextGoal.target) * 100)}%</p>
-        ${progressBar(nextGoal.saved / nextGoal.target, '')}
-        <p class="card-link"><a href="#/goals">All savings goals &rarr;</a></p>
-      </section>
-    </div>
-  </div>`;
+  return (
+    '<section class="page-head">' +
+    '<div><h1>The Alvarez household</h1>' +
+    '<p class="lede">Every dollar in, every dollar out — one page the whole family can read at a glance.</p></div>' +
+    monthSwitcher(monthKey) + '</section>' +
+    '<section class="stats" aria-label="Month summary">' +
+    statCard('Money in', money(t.income), '3 paydays and refunds in ' + monthLabel(monthKey), 'good') +
+    statCard('Money out', money(t.spending), 'Across ' + month.expenses.length + ' purchases and bills') +
+    statCard('Kept this month', money(t.saved), 'Saved, not spent — ' + t.rate + '% of income', 'good') +
+    statCard('Savings rate', t.rate + '%', top ? 'Biggest spend: ' + top + ' at ' + money(cats[top]) : 'No spending yet') +
+    '</section>' +
+    '<section class="grid-2">' +
+    '<article class="card"><h2>Where the money went</h2>' +
+    '<div class="donut-wrap">' + donutChart(cats, 220) +
+    '<ul class="legend">' + legend + '</ul></div>' +
+    '<p class="card-note">Housing is the fixed anchor; groceries are the biggest bill the family can still steer.</p></article>' +
+    '<article class="card"><h2>Bills coming up</h2>' +
+    '<ul class="bill-list">' + upcoming.map((b) => billRow(b, false)).join('') + '</ul>' +
+    '<p class="card-note">' + upcoming.length + ' bills due before the middle of December, ' +
+    money(upcoming.reduce((s, b) => s + b.amount, 0)) + ' in all. <a href="#/bills">See all bills</a></p></article>' +
+    '</section>' +
+    '<section class="grid-2">' +
+    '<article class="card"><h2>Savings goals</h2>' +
+    state.goals.map((g) =>
+      '<div class="goal"><div class="goal-head"><strong>' + esc(g.name) + '</strong>' +
+      '<span>' + money(g.saved) + ' of ' + money(g.target) + ' · ' + pct(g.saved, g.target) + '%</span></div>' +
+      progressBar(g.saved, g.target, 'goal') + '<p class="goal-note">' + esc(g.note) + '</p></div>'
+    ).join('') + '</section>' +
+    '<article class="card"><h2>Latest spending</h2>' +
+    '<ul class="tx-list">' + recent.map((tx) =>
+      '<li><span class="tx-date">' + niceDate(tx.date) + '</span><span class="tx-desc">' + esc(tx.desc) + '</span>' +
+      '<span class="tx-cat">' + esc(tx.cat) + '</span><strong class="tx-amount">−' + money(tx.amount) + '</strong></li>'
+    ).join('') + '</ul>' +
+    '<p class="card-note"><a href="#/transactions">See all ' + month.expenses.length + ' ' + monthLabel(monthKey) + ' transactions</a></p></article>' +
+    '</section>'
+  );
 }
 
-export function renderTransactions(state, query) {
-  const month = state.month;
-  let list = monthTransactions(state, month);
-  const totals = monthTotals(state, month);
-  const cat = query.get('category') || '';
-  const q = (query.get('q') || '').toLowerCase();
-  const type = query.get('type') || 'all';
-  if (cat) list = list.filter((t) => t.category === cat);
-  if (q) list = list.filter((t) => t.description.toLowerCase().includes(q) || t.account.toLowerCase().includes(q));
-  if (type === 'in') list = list.filter((t) => t.amount > 0);
-  if (type === 'out') list = list.filter((t) => t.amount < 0);
-  const shownOut = list.filter((t) => t.amount < 0).reduce((s, t) => s + -t.amount, 0);
-  const shownIn = list.filter((t) => t.amount > 0).reduce((s, t) => s + t.amount, 0);
+// ---- Transactions ---------------------------------------------------------
 
-  return `<section class="page-head">
-    <div><h1>Transactions</h1>
-    <p class="lede">${list.length} transactions in ${monthName(month)} — ${formatMoney(shownIn)} in, ${formatMoney(shownOut)} out. Month total: ${formatMoney(totals.income)} in, ${formatMoney(totals.spending)} out.</p></div>
-  </section>
+let txFilterCat = 'All';
+let txFilterText = '';
 
-  <section class="card">
-    <h2>Add a transaction</h2>
-    <form id="add-tx" class="form-grid">
-      <label>Date <input type="date" name="date" value="${month}-25" required></label>
-      <label>What <input type="text" name="description" placeholder="e.g. GreenMart weekly shop" required maxlength="80"></label>
-      <label>Category <select name="category">${CATEGORIES.map((c) => `<option>${c.name}</option>`).join('')}</select></label>
-      <label>Amount (USD) <input type="number" name="amount" step="0.01" min="0.01" placeholder="42.50" required></label>
-      <label>Direction <select name="direction"><option value="out">Money out</option><option value="in">Money in</option></select></label>
-      <label>Account <select name="account"><option>Checking</option><option>Credit card</option><option>Cash</option><option>Savings</option></select></label>
-      <div class="form-actions"><button class="btn primary" type="submit">Add transaction</button></div>
-    </form>
-    <p class="hint">Added transactions are saved on this device and included in every total, chart and budget at once.</p>
-  </section>
+function renderTransactions(monthKey) {
+  const month = state.months[monthKey];
+  const cats = categoryTotals(monthKey);
+  const shown = month.expenses
+    .slice()
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .filter((tx) => (txFilterCat === 'All' || tx.cat === txFilterCat) &&
+      (txFilterText === '' || tx.desc.toLowerCase().includes(txFilterText)));
+  const shownTotal = sumAmounts(shown);
+  const catOptions = ['All'].concat(CATEGORIES.map((c) => c.name)).map((c) =>
+    '<option' + (c === txFilterCat ? ' selected' : '') + '>' + esc(c) + '</option>'
+  ).join('');
 
-  <section class="card">
-    <h2>Filter</h2>
-    <form id="filter-tx" class="form-grid filters">
-      <label>Search <input type="search" name="q" value="${esc(query.get('q') || '')}" placeholder="Shop, bill, account…"></label>
-      <label>Category <select name="category"><option value="">All categories</option>${CATEGORIES.map((c) => `<option${c.name === cat ? ' selected' : ''}>${c.name}</option>`).join('')}</select></label>
-      <label>Type <select name="type"><option value="all"${type === 'all' ? ' selected' : ''}>All</option><option value="in"${type === 'in' ? ' selected' : ''}>Money in</option><option value="out"${type === 'out' ? ' selected' : ''}>Money out</option></select></label>
-      <div class="form-actions"><button class="btn" type="submit">Apply filters</button> <a class="btn ghost" href="#/transactions">Clear</a></div>
-    </form>
-    ${list.length ? `<div class="table-scroll"><table class="tx">
-      <thead><tr><th>Date</th><th>What</th><th>Category</th><th>Account</th><th>Amount</th><th></th></tr></thead>
-      <tbody>${list.map((t) => txRow(t, true)).join('')}</tbody>
-    </table></div>` : '<p class="empty">Nothing matches those filters. Try clearing them.</p>'}
-  </section>`;
+  return (
+    '<section class="page-head"><div><h1>Transactions</h1>' +
+    '<p class="lede">Everything the household spent in ' + monthLabel(monthKey) + ' — add a purchase, filter by category, or remove a mistake.</p></div>' +
+    monthSwitcher(monthKey) + '</section>' +
+    '<section class="card"><h2>Add a transaction</h2>' +
+    '<form id="tx-form" class="tx-form">' +
+    '<label>Date <input type="date" name="date" value="2026-11-26" required></label>' +
+    '<label>What was it? <input type="text" name="desc" placeholder="e.g. GreenMart weekly shop" required maxlength="80"></label>' +
+    '<label>Category <select name="cat">' + CATEGORIES.map((c) => '<option>' + esc(c.name) + '</option>').join('') + '</select></label>' +
+    '<label>Amount ($) <input type="number" name="amount" min="0.01" step="0.01" placeholder="0.00" required></label>' +
+    '<label>Type <select name="kind"><option value="expense">Spending</option><option value="income">Money in</option></select></label>' +
+    '<button class="btn" type="submit">Add it</button></form>' +
+    '<p class="card-note">Added transactions save in this browser and change the totals everywhere at once.</p></section>' +
+    '<section class="card"><h2>All spending — ' + monthLabel(monthKey) + '</h2>' +
+    '<div class="filters"><label>Category <select id="tx-cat">' + catOptions + '</select></label>' +
+    '<label>Search <input type="search" id="tx-search" placeholder="Search purchases…" value="' + esc(txFilterText) + '"></label>' +
+    '<p class="filter-total">Showing ' + shown.length + ' of ' + month.expenses.length + ' · ' + money(shownTotal) + '</p></div>' +
+    (shown.length === 0
+      ? '<p class="empty">Nothing matches that filter. Try another category or clear the search.</p>'
+      : '<ul class="tx-list tx-list-full">' + shown.map((tx) => {
+          const idx = month.expenses.indexOf(tx);
+          return '<li><span class="tx-date">' + niceDate(tx.date) + '</span><span class="tx-desc">' + esc(tx.desc) + '</span>' +
+            '<span class="tx-cat">' + esc(tx.cat) + '</span><strong class="tx-amount">−' + money(tx.amount) + '</strong>' +
+            '<button class="btn btn-small btn-danger" data-del="' + idx + '">Delete</button></li>';
+        }).join('') + '</ul>') +
+    '<p class="card-note">Total spending this month: ' + money(sumAmounts(month.expenses)) + ' across ' + month.expenses.length +
+    ' transactions. Money in: ' + money(sumAmounts(month.income)) + '.</p></section>'
+  );
 }
 
-export function renderBudgets(state) {
-  const month = state.month;
-  const budgets = budgetProgress(state, month);
-  const totalLimit = budgets.reduce((s, b) => s + b.limit, 0);
-  const totalSpent = budgets.reduce((s, b) => s + b.spent, 0);
-  return `<section class="page-head">
-    <div><h1>Budgets — ${monthName(month)}</h1>
-    <p class="lede">${formatMoney(totalSpent)} spent of ${formatMoney(totalLimit)} budgeted. Set a limit per category; the bars update as you add transactions.</p></div>
-  </section>
-  <section class="card">
-    <form id="edit-budgets">
-    <table class="tx budgets">
-      <thead><tr><th>Category</th><th>Spent</th><th>Budget</th><th>Left</th><th>Progress</th></tr></thead>
-      <tbody>
-      ${budgets.map((b) => {
-        const frac = b.spent / b.limit;
-        const tone = frac > 1 ? 'over' : frac > 0.85 ? 'warn' : '';
-        const leftCls = b.left < 0 ? 'amount out' : 'amount in';
-        return `<tr>
-          <td><span class="swatch" style="background:${categoryColor(b.category)}"></span> ${esc(b.category)}</td>
-          <td>${formatMoney(b.spent)}</td>
-          <td><label class="sr-only" for="budget-${esc(b.category)}">Budget for ${esc(b.category)}</label><input class="budget-input" id="budget-${esc(b.category)}" type="number" min="0" step="1" name="budget:${esc(b.category)}" value="${b.limit}"> </td>
-          <td class="${leftCls}">${b.left < 0 ? '−' : ''}${formatMoney(Math.abs(b.left))}${b.left < 0 ? ' over' : ' left'}</td>
-          <td class="progress-cell">${progressBar(frac, tone)}<span class="pct">${Math.round(frac * 100)}%</span></td>
-        </tr>`;
-      }).join('')}
-      </tbody>
-    </table>
-    <div class="form-actions"><button class="btn primary" type="submit">Save budgets</button></div>
-    </form>
-    <p class="hint">Tip: a household that keeps groceries under ${formatMoney(850)} and dining out under ${formatMoney(300)} frees about ${formatMoney(150)} a month for savings.</p>
-  </section>`;
-}
-
-export function renderGoals(state) {
-  const totalSaved = state.goals.reduce((s, g) => s + g.saved, 0);
-  const totalTarget = state.goals.reduce((s, g) => s + g.target, 0);
-  return `<section class="page-head">
-    <div><h1>Savings goals</h1>
-    <p class="lede">${formatMoney(totalSaved)} saved toward ${formatMoney(totalTarget)} of goals. Add money to a goal whenever there is something left over.</p></div>
-  </section>
-  <div class="grid-2 goals">
-  ${state.goals.map((g) => {
-    const pct = Math.round((g.saved / g.target) * 100);
-    return `<section class="card goal">
-      <h2>${esc(g.name)}</h2>
-      <p class="goal-figures"><strong>${formatMoney(g.saved)}</strong> of ${formatMoney(g.target)} <span class="pct">${pct}%</span></p>
-      ${progressBar(g.saved / g.target, '')}
-      <p>${esc(g.note)}</p>
-      <form class="add-to-goal" data-goal="${g.id}">
-        <label>Add to this goal <input type="number" name="amount" min="1" step="1" placeholder="50" required></label>
-        <button class="btn" type="submit">Add</button>
-      </form>
-    </section>`;
-  }).join('')}
-  </div>
-  <section class="card">
-    <h2>Start a new goal</h2>
-    <form id="add-goal" class="form-grid">
-      <label>Goal name <input type="text" name="name" placeholder="e.g. New washing machine" required maxlength="60"></label>
-      <label>Target (USD) <input type="number" name="target" min="1" step="1" placeholder="1200" required></label>
-      <label>Saved so far (USD) <input type="number" name="saved" min="0" step="1" value="0"></label>
-      <label>Why it matters <input type="text" name="note" placeholder="One line about this goal" maxlength="120"></label>
-      <div class="form-actions"><button class="btn primary" type="submit">Add goal</button></div>
-    </form>
-  </section>`;
-}
-
-export function renderReports(state) {
-  const months = ['2026-09', '2026-10', '2026-11'].map((m) => {
-    const t = monthTotals(state, m);
-    return { label: monthName(m).split(' ')[0].slice(0, 3), income: t.income, spending: t.spending };
+function wireTransactions(monthKey) {
+  const form = document.getElementById('tx-form');
+  if (form) {
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const data = new FormData(form);
+      const amount = Math.round(Number(data.get('amount')) * 100) / 100;
+      const desc = String(data.get('desc') || '').trim();
+      const date = String(data.get('date') || monthKey + '-01');
+      if (!desc || !(amount > 0)) return;
+      if (data.get('kind') === 'income') {
+        state.months[monthKey].income.push({ date, desc, amount });
+      } else {
+        state.months[monthKey].expenses.push({ date, desc, cat: String(data.get('cat')), amount });
+      }
+      saveState();
+      form.reset();
+      const dateInput = form.querySelector('input[name="date"]');
+      if (dateInput) dateInput.value = '2026-11-26';
+      App.render();
+    });
+  }
+  const cat = document.getElementById('tx-cat');
+  if (cat) cat.addEventListener('change', () => { txFilterCat = cat.value; App.render(); });
+  const search = document.getElementById('tx-search');
+  if (search) search.addEventListener('input', () => { txFilterText = search.value.trim().toLowerCase(); App.render(); });
+  document.querySelectorAll('[data-del]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.months[monthKey].expenses.splice(Number(btn.getAttribute('data-del')), 1);
+      saveState();
+      App.render();
+    });
   });
-  const byCat = spendingByCategory(state, state.month);
-  const top = byCat[0];
-  const totals = monthTotals(state, state.month);
-  const prev = monthTotals(state, '2026-10');
-  const dining = byCat.find((p) => p.category === 'Dining Out');
-  const diningPrev = spendingByCategory(state, '2026-10').find((p) => p.category === 'Dining Out');
-  const diningChange = dining && diningPrev ? Math.round(((dining.amount - diningPrev.amount) / diningPrev.amount) * 100) : 0;
-  const grocery = byCat.find((p) => p.category === 'Groceries');
-
-  const rateMonths = ['2026-09', '2026-10', '2026-11'].map((m) => {
-    const t = monthTotals(state, m);
-    return { label: monthName(m).split(' ')[0].slice(0, 3), rate: t.rate, saved: t.saved };
-  });
-  const rateTrend = rateMonths[2].rate - rateMonths[0].rate;
-  const rateTrendNote = rateTrend >= 0
-    ? `up ${Math.round(rateTrend * 100)} points since September`
-    : `down ${Math.round(-rateTrend * 100)} points since September`;
-
-  return `<section class="page-head">
-    <div><h1>Reports</h1>
-    <p class="lede">Three months of the household's money, side by side — and what it means.</p></div>
-  </section>
-  <section class="card">
-    <h2>Income vs spending</h2>
-    ${monthBars(months)}
-    <p class="hint">September–November 2026. Income is steady at ${formatMoney(6850)} a month; spending moves with the seasons.</p>
-  </section>
-  <section class="card">
-    <h2>Savings rate trend</h2>
-    ${savingsRateBars(rateMonths)}
-    <p class="hint">Share of income kept each month — November kept ${Math.round(rateMonths[2].rate * 100)}% (${formatMoney(rateMonths[2].saved)}), ${rateTrendNote}. A rate above 30% keeps the emergency fund on track.</p>
-  </section>
-  <div class="grid-2">
-    <section class="card">
-      <h2>Where November's money went</h2>
-      ${donutChart(byCat, byCat.reduce((s, p) => s + p.amount, 0))}
-    </section>
-    <section class="card">
-      <h2>What the numbers say</h2>
-      <ul class="insights">
-        <li><strong>Biggest cost: ${esc(top.category)}.</strong> ${formatMoney(top.amount)} in November — ${Math.round((top.amount / totals.spending) * 100)}% of all spending. It is fixed, so the lever is everywhere else.</li>
-        <li><strong>Savings rate ${Math.round(totals.rate * 100)}%.</strong> ${formatMoney(totals.saved)} stayed in the household this month, ${totals.saved >= prev.saved ? 'more' : 'less'} than October's ${formatMoney(prev.saved)}.</li>
-        ${dining ? `<li><strong>Dining out is ${diningChange >= 0 ? 'up' : 'down'} ${Math.abs(diningChange)}% on October.</strong> ${formatMoney(dining.amount)} this month. Cooking two more nights a week would save roughly ${formatMoney(120)} a month.</li>` : ''}
-        ${grocery ? `<li><strong>Groceries: ${formatMoney(grocery.amount)}.</strong> Four weekly shops, averaging ${formatMoney(Math.round(grocery.amount / 4))} each — steady, and the easiest place to shave a little with a list.</li>` : ''}
-        <li><strong>Subscriptions are quiet money.</strong> ${formatMoney(32)} a month for the streaming bundle — worth a yearly check that everyone still watches it.</li>
-      </ul>
-    </section>
-  </div>`;
 }
 
-export function renderBills(state) {
-  const month = state.month;
-  const paid = state.paid[month] || {};
-  const sorted = [...state.bills].sort((a, b) => a.dueDay - b.dueDay);
-  const total = sorted.reduce((s, b) => s + b.amount, 0);
-  const paidTotal = sorted.filter((b) => paid[b.id]).reduce((s, b) => s + b.amount, 0);
-  const remaining = sorted.filter((b) => !paid[b.id]);
-  return `<section class="page-head">
-    <div><h1>Bills — ${monthName(month)}</h1>
-    <p class="lede">${formatMoney(paidTotal)} of ${formatMoney(total)} paid. ${remaining.length} bill${remaining.length === 1 ? '' : 's'} still to go.</p></div>
-  </section>
-  <section class="card">
-    <table class="tx bills">
-      <thead><tr><th>Bill</th><th>Category</th><th>Due</th><th>Amount</th><th>How</th><th>Status</th><th></th></tr></thead>
-      <tbody>
-      ${sorted.map((b) => `<tr class="${paid[b.id] ? 'paid' : ''}">
-        <td>${esc(b.name)}</td>
-        <td><span class="chip">${esc(b.category)}</span></td>
-        <td>${monthName(month).split(' ')[0]} ${b.dueDay}</td>
-        <td class="amount">${formatMoney(b.amount)}</td>
-        <td>${b.autopay ? 'Autopay' : 'Manual'}</td>
-        <td>${paid[b.id] ? '<span class="pill done">Paid ✓</span>' : '<span class="pill due">To pay</span>'}</td>
-        <td>${paid[b.id]
-          ? `<button type="button" class="mini" data-unpay-bill="${b.id}">Undo</button>`
-          : `<button type="button" class="mini primary" data-pay-bill="${b.id}">Mark paid</button>`}</td>
-      </tr>`).join('')}
-      </tbody>
-    </table>
-    <p class="hint">Marking a bill paid moves it out of “coming up” on the dashboard and into this month's paid total. Autopay bills are marked paid automatically on their due day in a real bank feed — here you tap the button.</p>
-  </section>`;
+// ---- Budgets --------------------------------------------------------------
+
+function renderBudgets(monthKey) {
+  const cats = categoryTotals(monthKey);
+  const rows = CATEGORIES.map((c) => {
+    const spent = cats[c.name] || 0;
+    const b = budgetFor(monthKey, c.name);
+    const left = Math.round((b.limit - spent) * 100) / 100;
+    const over = spent > b.limit;
+    const note = b.rolledFrom
+      ? 'Rolled forward from ' + monthLabel(b.rolledFrom) + ' — no limit set for this month.'
+      : 'Set for ' + monthLabel(monthKey) + '.';
+    return (
+      '<article class="budget-row' + (over ? ' budget-over' : '') + '">' +
+      '<div class="budget-head"><strong>' + esc(c.name) + '</strong>' +
+      '<span class="budget-figures">' + money(spent) + ' spent of ' + money(b.limit) + '</span></div>' +
+      progressBar(spent, b.limit) +
+      '<div class="budget-foot"><span class="' + (over ? 'over-text' : 'left-text') + '">' +
+      (over ? money(-left) + ' over budget' : money(left) + ' left') + '</span>' +
+      '<span class="muted">' + note + '</span>' +
+      '<label class="budget-edit">Limit $ <input type="number" min="0" step="1" value="' + b.limit + '" data-budget-cat="' + esc(c.name) + '" aria-label="Monthly limit for ' + esc(c.name) + '"></label>' +
+      '<button class="btn btn-small" data-save-budget="' + esc(c.name) + '">Save limit</button></div>' +
+      '</article>'
+    );
+  }).join('');
+  const totalLimit = CATEGORIES.reduce((t, c) => t + budgetFor(monthKey, c.name).limit, 0);
+  const t = monthTotals(monthKey);
+  const overCats = CATEGORIES.filter((c) => (cats[c.name] || 0) > budgetFor(monthKey, c.name).limit).length;
+
+  return (
+    '<section class="page-head"><div><h1>Budgets</h1>' +
+    '<p class="lede">A limit for every category in ' + monthLabel(monthKey) + '. Change a limit and the bar, the leftover and the reports all follow.</p></div>' +
+    monthSwitcher(monthKey) + '</section>' +
+    '<section class="stats" aria-label="Budget summary">' +
+    statCard('Planned spending', money(totalLimit), 'Sum of every category limit') +
+    statCard('Actually spent', money(t.spending), 'Across ' + state.months[monthKey].expenses.length + ' transactions') +
+    statCard('Still in the plan', money(Math.round((totalLimit - t.spending) * 100) / 100), overCats + ' categor' + (overCats === 1 ? 'y' : 'ies') + ' over budget', overCats ? '' : 'good') +
+    '</section>' +
+    '<section class="card budget-list">' + rows + '</section>' +
+    '<p class="card-note">Limits are saved in this browser. A month with no limits of its own — like October — inherits the most recent month that set them.</p>'
+  );
+}
+
+function wireBudgets(monthKey) {
+  document.querySelectorAll('[data-save-budget]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cat = btn.getAttribute('data-save-budget');
+      const input = document.querySelector('[data-budget-cat="' + cat + '"]');
+      const value = Math.max(0, Math.round(Number(input.value) || 0));
+      if (!state.budgets[monthKey]) state.budgets[monthKey] = {};
+      state.budgets[monthKey][cat] = value;
+      saveState();
+      App.render();
+    });
+  });
+}
+
+// ---- Reports --------------------------------------------------------------
+
+function buildInsights(monthKey) {
+  const t = monthTotals(monthKey);
+  const cats = categoryTotals(monthKey);
+  const ranked = Object.keys(cats).sort((a, b) => cats[b] - cats[a]);
+  const top = ranked[0];
+  const rates = MONTHS.map((m) => monthTotals(m.key).rate);
+  const insights = [];
+  if (top) {
+    insights.push('<strong>' + esc(top) + '</strong> is the biggest spend at ' + money(cats[top]) + ' — about ' +
+      pct(cats[top], t.spending) + '% of every dollar out in ' + monthLabel(monthKey) + '.');
+  }
+  if (rates[2] < rates[0]) {
+    insights.push('The savings rate has slipped from ' + rates[0] + '% in September to ' + rates[2] +
+      '% in November, mostly because October and November carried one-off repairs — a $400 washer fix, then $302 of brake pads.');
+  }
+  const overCats = CATEGORIES.filter((c) => (cats[c.name] || 0) > budgetFor(monthKey, c.name).limit);
+  if (overCats.length) {
+    insights.push(overCats.length + ' categor' + (overCats.length === 1 ? 'y is' : 'ies are') + ' over budget this month: ' +
+      overCats.map((c) => esc(c.name)).join(', ') + '. The November limits were raised after October overspent in seven categories.');
+  } else {
+    insights.push('Every category is inside its limit this month — the plan is holding.');
+  }
+  const goal = state.goals[0];
+  const monthsToGoal = Math.max(1, Math.ceil((goal.target - goal.saved) / Math.max(t.saved, 1)));
+  insights.push('At November’s pace of ' + money(t.saved) + ' kept a month, the ' + esc(goal.name.toLowerCase()) +
+    ' reaches ' + money(goal.target) + ' in about ' + (monthsToGoal === 1 ? 'one month' : monthsToGoal + ' months') + '.');
+  insights.push('Housing takes ' + money(cats.Housing || 0) + ' of every month — fixed, planned, and never a surprise.');
+  return insights;
+}
+
+function renderReports(monthKey) {
+  const totalsByMonth = MONTHS.map((m) => {
+    const t = monthTotals(m.key);
+    return { short: m.short, income: t.income, spending: t.spending };
+  });
+  const rates = MONTHS.map((m) => ({ short: m.short, rate: monthTotals(m.key).rate }));
+  const cats = categoryTotals(monthKey);
+  const ranked = Object.keys(cats).sort((a, b) => cats[b] - cats[a]);
+  const t = monthTotals(monthKey);
+  const insights = buildInsights(monthKey);
+
+  return (
+    '<section class="page-head"><div><h1>Reports</h1>' +
+    '<p class="lede">Three months side by side, in plain language — what came in, what went out, and what it means for the family.</p></div>' +
+    monthSwitcher(monthKey) + '</section>' +
+    '<section class="grid-2">' +
+    '<article class="card"><h2>Money in vs money out</h2>' +
+    incomeBars(totalsByMonth, 560, 300) +
+    '<p class="legend-line"><span class="swatch" style="background:#1d5c43"></span> Money in &nbsp; <span class="swatch" style="background:#c05a2e"></span> Money out</p></article>' +
+    '<article class="card"><h2>Savings rate — Sep to Nov</h2>' +
+    rateTrend(rates, 560, 300) +
+    '<p class="card-note">September 50% · October 41% · November ' + rates[2].rate + '%. Two one-off repairs pulled the rate down; the underlying habit is steady.</p></article>' +
+    '</section>' +
+    '<section class="grid-2">' +
+    '<article class="card"><h2>Where November’s money went</h2>' +
+    '<table class="cat-table"><thead><tr><th>Category</th><th>Spent</th><th>Share</th><th>Limit</th></tr></thead><tbody>' +
+    ranked.map((name) =>
+      '<tr><td><span class="swatch" style="background:' + categoryColor(name) + '"></span>' + esc(name) + '</td>' +
+      '<td>' + money(cats[name]) + '</td><td>' + pct(cats[name], t.spending) + '%</td>' +
+      '<td>' + money(budgetFor(monthKey, name).limit) + '</td></tr>'
+    ).join('') + '</tbody></table></article>' +
+    '<article class="card"><h2>What this means</h2><ul class="insights">' +
+    insights.map((s) => '<li>' + s + '</li>').join('') + '</ul>' +
+    '<p class="card-note">Figures as of ' + AS_OF_LABEL + '. <a href="#/budgets">Adjust the budgets</a> to see the plan change.</p></article>' +
+    '</section>'
+  );
+}
+
+// ---- Bills ----------------------------------------------------------------
+
+function renderBills() {
+  const sorted = state.bills.slice().sort((a, b) => a.due.localeCompare(b.due));
+  const unpaid = sorted.filter((b) => !b.paid);
+  const unpaidTotal = unpaid.reduce((s, b) => s + b.amount, 0);
+  const paid = sorted.filter((b) => b.paid);
+  return (
+    '<section class="page-head"><div><h1>Bills</h1>' +
+    '<p class="lede">Every regular bill, its due date and whether it is paid. Mark one paid and it moves to the done list — and off the dashboard’s “coming up”.</p></div></section>' +
+    '<section class="stats" aria-label="Bills summary">' +
+    statCard('Still to pay', money(unpaidTotal), unpaid.length + ' bills outstanding') +
+    statCard('Next bill', unpaid.length ? esc(unpaid[0].name) : 'Nothing outstanding', unpaid.length ? niceDate(unpaid[0].due) + ' · ' + money(unpaid[0].amount) : '') +
+    statCard('Paid this cycle', money(paid.reduce((s, b) => s + b.amount, 0)), paid.length + ' bills already settled', 'good') +
+    '</section>' +
+    '<section class="card"><h2>To pay</h2>' +
+    (unpaid.length
+      ? '<ul class="bill-list">' + unpaid.map((b) => billRow(b, true)).join('') + '</ul>'
+      : '<p class="empty">Everything is paid. Nice work.</p>') + '</section>' +
+    '<section class="card"><h2>Paid</h2>' +
+    (paid.length
+      ? '<ul class="bill-list">' + paid.map((b) => billRow(b, true)).join('') + '</ul>'
+      : '<p class="empty">Nothing paid yet.</p>') + '</section>'
+  );
+}
+
+function wireBills() {
+  document.querySelectorAll('[data-bill]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const bill = state.bills.find((b) => b.id === btn.getAttribute('data-bill'));
+      if (bill) {
+        bill.paid = !bill.paid;
+        saveState();
+        App.render();
+      }
+    });
+  });
 }

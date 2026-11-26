@@ -1,114 +1,136 @@
-// Home Ledger charts: small SVG builders, no library. Every chart is drawn
-// from the figures passed in, so the pictures always match the tables.
+// Home Ledger — charts.js
+// Small SVG chart builders with no dependencies: a spending donut, grouped
+// bars for income against spending, and a savings-rate trend line. Each
+// function returns an SVG string the views drop into the page.
 
-import { categoryColor, formatMoney } from './data.js';
-
-function polar(cx, cy, r, angleDeg) {
-  const a = ((angleDeg - 90) * Math.PI) / 180;
-  return [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+function esc(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
-function donutSlice(cx, cy, rOuter, rInner, start, end) {
-  const [x1, y1] = polar(cx, cy, rOuter, start);
-  const [x2, y2] = polar(cx, cy, rOuter, end);
-  const [x3, y3] = polar(cx, cy, rInner, end);
-  const [x4, y4] = polar(cx, cy, rInner, start);
-  const large = end - start > 180 ? 1 : 0;
-  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${rOuter} ${rOuter} 0 ${large} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} L ${x3.toFixed(1)} ${y3.toFixed(1)} A ${rInner} ${rInner} 0 ${large} 0 ${x4.toFixed(1)} ${y4.toFixed(1)} Z`;
-}
-
-// Donut of spending by category, with a legend and the month's total in
-// the middle. `parts` is [{category, amount}] sorted largest first.
-export function donutChart(parts, total) {
-  if (!parts.length) {
-    return '<p class="empty">No spending recorded this month yet.</p>';
+// Donut: one arc per category with a share above 1% of the month's spending.
+// Returns the SVG plus a legend list the view renders beside it.
+function donutChart(totals, size) {
+  const entries = Object.keys(totals)
+    .map((name) => ({ name, value: totals[name], color: categoryColor(name) }))
+    .filter((e) => e.value > 0)
+    .sort((a, b) => b.value - a.value);
+  const total = entries.reduce((t, e) => t + e.value, 0) || 1;
+  const r = 78;
+  const cx = size / 2;
+  const cy = size / 2;
+  const stroke = 30;
+  let angle = -Math.PI / 2;
+  let arcs = '';
+  for (const e of entries) {
+    const share = e.value / total;
+    const a0 = angle;
+    const a1 = angle + share * Math.PI * 2;
+    // A hair of gap between slices so the donut reads as separate wedges.
+    const gap = 0.012;
+    const x0 = cx + r * Math.cos(a0 + gap);
+    const y0 = cy + r * Math.sin(a0 + gap);
+    const x1 = cx + r * Math.cos(a1 - gap);
+    const y1 = cy + r * Math.sin(a1 - gap);
+    const large = a1 - a0 - gap * 2 > Math.PI ? 1 : 0;
+    arcs +=
+      '<path d="M ' + x0.toFixed(1) + ' ' + y0.toFixed(1) +
+      ' A ' + r + ' ' + r + ' 0 ' + large + ' 1 ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
+      '" fill="none" stroke="' + e.color + '" stroke-width="' + stroke + '" />\n';
+    angle = a1;
   }
-  const cx = 110;
-  const cy = 110;
-  const rOuter = 100;
-  const rInner = 62;
-  let angle = 0;
-  const slices = parts.map((p) => {
-    const share = p.amount / total;
-    const start = angle;
-    const end = angle + share * 360;
-    angle = end;
-    // A full circle needs two arcs; shave a hair off the end so the path closes.
-    const path = share >= 0.999
-      ? donutSlice(cx, cy, rOuter, rInner, 0, 359.99)
-      : donutSlice(cx, cy, rOuter, rInner, start, end);
-    return `<path d="${path}" fill="${categoryColor(p.category)}"><title>${p.category}: ${formatMoney(p.amount)}</title></path>`;
-  }).join('');
-  const legend = parts.map((p) => {
-    const pct = Math.round((p.amount / total) * 100);
-    return `<li><span class="swatch" style="background:${categoryColor(p.category)}"></span>` +
-      `<span class="legend-name">${p.category}</span>` +
-      `<span class="legend-amount">${formatMoney(p.amount)}</span>` +
-      `<span class="legend-pct">${pct}%</span></li>`;
-  }).join('');
-  return `<div class="donut-wrap">
-    <svg class="donut" viewBox="0 0 220 220" role="img" aria-label="Spending by category">
-      ${slices}
-      <text x="110" y="104" text-anchor="middle" class="donut-total">${formatMoney(total)}</text>
-      <text x="110" y="126" text-anchor="middle" class="donut-label">spent</text>
-    </svg>
-    <ul class="legend">${legend}</ul>
-  </div>`;
+  const center =
+    '<text x="' + cx + '" y="' + (cy - 6) + '" text-anchor="middle" class="donut-total">' +
+    money(total) + '</text>' +
+    '<text x="' + cx + '" y="' + (cy + 18) + '" text-anchor="middle" class="donut-label">spent</text>';
+  return (
+    '<svg viewBox="0 0 ' + size + ' ' + size + '" role="img" aria-label="Spending by category donut chart">' +
+    arcs + center + '</svg>'
+  );
 }
 
-// Grouped bars: income vs spending for a list of months.
-// `months` is [{label, income, spending}].
-export function monthBars(months) {
-  const max = Math.max(1, ...months.flatMap((m) => [m.income, m.spending]));
-  const barW = 34;
-  const gap = 26;
-  const groupW = barW * 2 + gap;
-  const width = months.length * groupW + 20;
-  const height = 220;
-  const base = 190;
-  const scale = 160 / max;
-  const bars = months.map((m, i) => {
-    const x = 20 + i * groupW;
-    const ih = Math.max(2, Math.round(m.income * scale));
-    const sh = Math.max(2, Math.round(m.spending * scale));
-    return `<rect x="${x}" y="${base - ih}" width="${barW}" height="${ih}" rx="3" fill="#2f6b4f"><title>${m.label} income ${formatMoney(m.income)}</title></rect>` +
-      `<rect x="${x + barW + 6}" y="${base - sh}" width="${barW}" height="${sh}" rx="3" fill="#b4552d"><title>${m.label} spending ${formatMoney(m.spending)}</title></rect>` +
-      `<text x="${x + barW}" y="${base + 18}" text-anchor="middle" class="bar-label">${m.label}</text>`;
+// Grouped bars: income beside spending for each month in MONTHS.
+function incomeBars(totalsByMonth, width, height) {
+  const max = Math.max.apply(null, totalsByMonth.map((m) => Math.max(m.income, m.spending))) || 1;
+  const padL = 58;
+  const padB = 28;
+  const padT = 24;
+  const plotH = height - padT - padB;
+  const plotW = width - padL - 12;
+  const groupW = plotW / totalsByMonth.length;
+  const barW = Math.min(34, (groupW - 36) / 2);
+  let bars = '';
+  let labels = '';
+  totalsByMonth.forEach((m, i) => {
+    const gx = padL + i * groupW + groupW / 2;
+    const ih = (m.income / max) * plotH;
+    const sh = (m.spending / max) * plotH;
+    bars +=
+      '<rect x="' + (gx - barW - 3).toFixed(1) + '" y="' + (padT + plotH - ih).toFixed(1) +
+      '" width="' + barW + '" height="' + ih.toFixed(1) + '" rx="3" fill="#1d5c43" />' +
+      '<rect x="' + (gx + 3).toFixed(1) + '" y="' + (padT + plotH - sh).toFixed(1) +
+      '" width="' + barW + '" height="' + sh.toFixed(1) + '" rx="3" fill="#c05a2e" />';
+    labels +=
+      '<text x="' + gx.toFixed(1) + '" y="' + (height - 8) + '" text-anchor="middle" class="chart-axis">' +
+      m.short + '</text>' +
+      '<text x="' + (gx - barW / 2 - 3).toFixed(1) + '" y="' + (padT + plotH - ih - 5).toFixed(1) +
+      '" text-anchor="middle" class="chart-value">' + money(m.income) + '</text>' +
+      '<text x="' + (gx + barW / 2 + 3).toFixed(1) + '" y="' + (padT + plotH - sh - 5).toFixed(1) +
+      '" text-anchor="middle" class="chart-value">' + money(m.spending) + '</text>';
+  });
+  const grid = [0.25, 0.5, 0.75, 1].map((f) => {
+    const y = padT + plotH - f * plotH;
+    return (
+      '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (width - 12) + '" y2="' + y.toFixed(1) + '" class="chart-grid" />' +
+      '<text x="' + (padL - 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" class="chart-axis">$' +
+      Math.round((max * f) / 1000) + 'k</text>'
+    );
   }).join('');
-  return `<svg class="bars" viewBox="0 0 ${width} ${height + 24}" role="img" aria-label="Income versus spending by month">
-    <line x1="10" y1="${base}" x2="${width - 10}" y2="${base}" class="bar-axis" />
-    ${bars}
-  </svg>
-  <p class="chart-key"><span class="key-dot" style="background:#2f6b4f"></span> Income <span class="key-dot" style="background:#b4552d"></span> Spending</p>`;
+  return (
+    '<svg viewBox="0 0 ' + width + ' ' + height + '" role="img" aria-label="Income against spending by month">' +
+    grid + bars + labels + '</svg>'
+  );
 }
 
-// Savings-rate trend: one vertical bar per month showing the share of
-// income kept (rate 0..1), scaled to 100% so months compare at a glance.
-// `months` is [{label, rate}].
-export function savingsRateBars(months) {
-  const barW = 56;
-  const gap = 44;
-  const width = months.length * (barW + gap) + 20;
-  const height = 220;
-  const base = 190;
-  const scale = 160; // 100% fills the chart height
-  const bars = months.map((m, i) => {
-    const x = 20 + i * (barW + gap);
-    const pct = Math.round(m.rate * 100);
-    const h = Math.max(2, Math.round(m.rate * scale));
-    return `<rect x="${x}" y="${base - h}" width="${barW}" height="${h}" rx="3" fill="#2f6b4f"><title>${m.label} savings rate ${pct}%</title></rect>` +
-      `<text x="${x + barW / 2}" y="${base - h - 8}" text-anchor="middle" class="bar-value">${pct}%</text>` +
-      `<text x="${x + barW / 2}" y="${base + 18}" text-anchor="middle" class="bar-label">${m.label}</text>`;
+// Savings-rate trend: a line with a dot per month, Sep 50% → Oct 41% → Nov 39%.
+function rateTrend(rates, width, height) {
+  const padL = 44;
+  const padB = 28;
+  const padT = 22;
+  const plotH = height - padT - padB;
+  const plotW = width - padL - 16;
+  const max = 60;
+  const xs = rates.map((r, i) => padL + (i / (rates.length - 1)) * plotW);
+  const ys = rates.map((r) => padT + plotH - (r.rate / max) * plotH);
+  const grid = [0, 20, 40, 60].map((v) => {
+    const y = padT + plotH - (v / max) * plotH;
+    return (
+      '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (width - 16) + '" y2="' + y.toFixed(1) + '" class="chart-grid" />' +
+      '<text x="' + (padL - 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" class="chart-axis">' + v + '%</text>'
+    );
   }).join('');
-  return `<svg class="bars" viewBox="0 0 ${width} ${height + 24}" role="img" aria-label="Savings rate by month">
-    <line x1="10" y1="${base}" x2="${width - 10}" y2="${base}" class="bar-axis" />
-    ${bars}
-  </svg>`;
+  const line = xs.map((x, i) => (i === 0 ? 'M ' : 'L ') + x.toFixed(1) + ' ' + ys[i].toFixed(1)).join(' ');
+  const dots = rates.map((r, i) =>
+    '<circle cx="' + xs[i].toFixed(1) + '" cy="' + ys[i].toFixed(1) + '" r="5" fill="#1d5c43" stroke="#fff" stroke-width="2" />' +
+    '<text x="' + xs[i].toFixed(1) + '" y="' + (ys[i] - 12).toFixed(1) + '" text-anchor="middle" class="chart-value-strong">' + r.rate + '%</text>' +
+    '<text x="' + xs[i].toFixed(1) + '" y="' + (height - 8) + '" text-anchor="middle" class="chart-axis">' + r.short + '</text>'
+  ).join('');
+  return (
+    '<svg viewBox="0 0 ' + width + ' ' + height + '" role="img" aria-label="Savings rate trend chart">' +
+    grid + '<path d="' + line + '" fill="none" stroke="#1d5c43" stroke-width="3" stroke-linecap="round" />' + dots + '</svg>'
+  );
 }
 
-// Horizontal progress bar used for budgets and goals.
-export function progressBar(fraction, tone) {
-  const pct = Math.max(0, Math.min(100, Math.round(fraction * 100)));
-  const cls = tone === 'over' ? 'bar over' : tone === 'warn' ? 'bar warn' : 'bar';
-  return `<div class="${cls}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>`;
+// A labelled progress bar: used for budget limits and savings goals.
+function progressBar(used, limit, tone) {
+  const ratio = limit > 0 ? Math.min(used / limit, 1) : 0;
+  const over = limit > 0 && used > limit;
+  const cls = over ? 'bar-fill bar-over' : tone === 'goal' ? 'bar-fill bar-goal' : 'bar-fill';
+  return (
+    '<div class="bar-track" role="img" aria-label="' + pct(used, limit) + '% used">' +
+    '<div class="' + cls + '" style="width:' + (ratio * 100).toFixed(1) + '%"></div></div>'
+  );
 }
